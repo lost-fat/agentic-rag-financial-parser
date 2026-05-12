@@ -24,6 +24,14 @@ class Settings(BaseSettings):
     PINECONE_API_KEY: str
     PINECONE_INDEX_NAME: str = "financial-parser-idx"
     
+    # Local RAG Tool (private LAN retrieval)
+    # If LOCAL_RAG_BASE_URL is set, Retriever can call your private RAG server
+    # to fetch top-k chunks, and only send those snippets to the public LLM.
+    LOCAL_RAG_BASE_URL: str = ""
+    LOCAL_RAG_API_KEY: str = ""
+    LOCAL_RAG_COLLECTION: str = "default"
+    LOCAL_RAG_TOP_K: int = 10
+
     
     # Structured DB & Storage
     MONGODB_URI: str

@@ -591,6 +591,70 @@ def retriever_node(state: AgentState) -> dict:
     logger.info(f"🔍 [5/8] Retriever: scope={scope}")
     start = time.time()
 
+    # ==========================
+    # LOCAL RAG TOOL (PRIVATE LAN)
+    # ==========================
+    # If configured, use a private retrieval server to fetch top-k chunks.
+    # This prevents sending the full corpus to public LLM endpoints; only
+    # retrieved snippets are used downstream for reasoning/generation.
+    from app.core.config import settings
+    if getattr(settings, "LOCAL_RAG_BASE_URL", ""):
+        try:
+            import httpx
+
+            base_url = str(settings.LOCAL_RAG_BASE_URL).rstrip("/")
+            url = f"{base_url}/retrieve"
+            headers = {}
+            if getattr(settings, "LOCAL_RAG_API_KEY", ""):
+                headers["X-Local-Rag-Key"] = str(settings.LOCAL_RAG_API_KEY)
+
+            payload = {
+                "query": state["user_query"],
+                "top_k": int(getattr(settings, "LOCAL_RAG_TOP_K", 10) or 10),
+                "collection": str(getattr(settings, "LOCAL_RAG_COLLECTION", "default") or "default"),
+            }
+
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.post(url, json=payload, headers=headers)
+            resp.raise_for_status()
+            data = resp.json() or {}
+            results = data.get("results", []) or []
+
+            chunks = []
+            for r in results:
+                md = r.get("metadata", {}) or {}
+                # Prefer normalized fields from the retrieval API.
+                source_path = r.get("source_path") or md.get("source_path") or md.get("source") or ""
+                source_file = str(source_path).split("/")[-1] if source_path else "unknown"
+                page = r.get("page")
+                if page is None:
+                    page = r.get("page_num", md.get("page_num", md.get("page", 0)))
+
+                chunks.append(
+                    {
+                        "score": float(r.get("score", 0.0)),
+                        "text": r.get("text", "") or "",
+                        "parent_text": r.get("text", "") or "",
+                        "source_file": source_file,
+                        "page": page if page is not None else 0,
+                        "chunk_type": "modular_rag",
+                        "is_temporary": False,
+                    }
+                )
+
+            # Local RAG scores are not guaranteed to be Pinecone cosine scores.
+            # Confidence is a UI hint; we map it conservatively.
+            top_confidence = float(chunks[0]["score"]) * 100 if chunks else 0.0
+            return {
+                "retrieved_chunks": chunks[:10],
+                "confidence": round(top_confidence, 1),
+                "is_fallback": False,
+                "latency": round(time.time() - start, 2),
+                "tracker_data": {"fetched": len(results), "golden": min(len(chunks), 10), "via": "local_rag"},
+            }
+        except Exception as e:
+            logger.error(f"Local RAG retrieval failed, falling back to Pinecone: {e}")
+
     try:
         query_vector = embed_query(state["user_query"])
     except pybreaker.CircuitBreakerError:
@@ -694,7 +758,6 @@ def retriever_node(state: AgentState) -> dict:
     # ==========================
     # COHERE RERANKER (OPTIONAL)
     # ==========================
-    from app.core.config import settings
     cohere_key = settings.COHERE_API_KEY
     final_chunks = chunks[:15] # Send max 15 chunks to Cohere to save API limits
     
